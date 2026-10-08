@@ -26,6 +26,10 @@ const els = {
   confirmCmd: $('confirm-cmd'),
   confirmYes: $('confirm-yes'),
   confirmNo: $('confirm-no'),
+  session: $('session-select'),
+  sessionNew: $('session-new'),
+  sessionDel: $('session-del'),
+  sessionInfo: $('session-info'),
 };
 
 let busy = false;
@@ -510,15 +514,108 @@ function handleEvent(ev) {
       setStatus('idle', '已停止');
       finishRun();
       break;
+    case 'session':
+      // 存档结果 / 会话切换：只更新顶栏那一小行字，绝不抢滚动
+      setSessionInfo(ev.name, ev.messages);
+      break;
     case 'end':
       finishRun();
       break;
   }
 }
 
+// ---------------------------------------------------------------- 会话
+
+function setSessionInfo(current, messages) {
+  if (!current) {
+    els.sessionInfo.textContent = messages ? '多轮中 · 未存档' : '';
+    return;
+  }
+  els.sessionInfo.textContent = '存档中 · ' + (messages || 0) + ' 条';
+}
+
+async function loadSessions() {
+  let d;
+  try {
+    d = await (await fetch('/api/sessions')).json();
+  } catch (e) {
+    return;   // 后端老版本没有这个接口：顶栏保持原样，不影响其它功能
+  }
+  const keep = d.current || '';
+  els.session.innerHTML = '';
+  const blank = document.createElement('option');
+  blank.value = '';
+  blank.textContent = '临时会话（不存档）';
+  els.session.appendChild(blank);
+  (d.sessions || []).forEach((s) => {
+    const o = document.createElement('option');
+    o.value = s.name;
+    o.textContent = s.name + '（' + s.messages + ' 条 · ' + s.when + '）';
+    els.session.appendChild(o);
+  });
+  els.session.value = keep;
+  setSessionInfo(d.current, d.messages);
+}
+
+function postSession(action, name) {
+  return fetch('/api/session', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: action, name: name || '' }),
+  }).then((r) => r.json());
+}
+
+els.session.addEventListener('change', async () => {
+  const v = els.session.value;
+  const d = await postSession(v ? 'open' : 'close', v);
+  if (d.error) {
+    alert(d.error);
+    loadSessions();
+    return;
+  }
+  await loadSessions();
+  // 必须告诉用户上下文换了，否则他会以为「我明明没说过这个」
+  if (v) {
+    const n = d.messages || 0;
+    addNotice(n ? '已切换到会话「' + v + '」，恢复了 ' + n + ' 条上下文'
+                 : '已切换到会话「' + v + '」（还没有存档，下一个任务会新建）', false);
+  } else {
+    addNotice('已切换回临时会话，上下文已清空，不落盘', false);
+  }
+});
+
+els.sessionNew.addEventListener('click', async () => {
+  const name = (prompt('新会话的名字（中英文都可以）') || '').trim();
+  if (!name) return;
+  const d = await postSession('new', name);
+  if (d.error) {
+    alert(d.error);
+    return;
+  }
+  await loadSessions();
+  addNotice('已新建会话「' + name + '」，之后的对话会存档到 sessions/', false);
+});
+
+els.sessionDel.addEventListener('click', async () => {
+  const name = els.session.value;
+  if (!name) {
+    alert('当前是临时会话，没有存档可删。');
+    return;
+  }
+  if (!confirm('删除会话存档「' + name + '」？里面的对话会一起删除。')) return;
+  const d = await postSession('delete', name);
+  if (d.error) {
+    alert(d.error);
+    return;
+  }
+  await loadSessions();
+  addNotice('已删除会话「' + name + '」', false);
+});
+
 function finishRun() {
   setBusy(false);
   loadTree();
+  loadSessions();   // 任务跑完，会话的条数/列表可能都变了
   refreshPreview();
 }
 
@@ -608,4 +705,5 @@ els.confirmNo.addEventListener('click', () => answerConfirm(false));
 // ---------------------------------------------------------------- 启动
 
 loadTree();
+loadSessions();
 els.input.focus();

@@ -30,6 +30,9 @@ from urllib.parse import parse_qs, urlparse
 from .agent import Agent
 from .cli import build_client
 from .config import TRACES_DIR, WORKSPACE_DIR, ensure_workspace
+from .context import Conversation
+from .session import delete as session_delete
+from .session import list_sessions, load as session_load, safe_name, save as session_save
 from .tools import set_confirm_hook
 from .trace import TraceRecorder, report_data
 
@@ -43,7 +46,14 @@ IGNORE_DIRS = {"__pycache__", "node_modules", ".git", ".venv", "venv", ".idea"}
 
 
 class Session:
-    """一次服务的共享状态：事件订阅者、确认队列、当前在跑的 agent。"""
+    """一次服务的共享状态：事件订阅者、确认队列、当前在跑的 agent、当前对话历史。
+
+    history 这个字段是「网页端多轮」的关键：
+        它跨任务保留，于是网页上连着发第二个任务时，模型能看到第一个任务的上下文。
+    session_name 决定要不要同时落盘：
+        None = 只在内存里（关掉浏览器就没了）；有名字 = 每次任务后存进 sessions/，
+        下次启动还能读回来。两条路径共用同一段对话，不重复实现。
+    """
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -51,6 +61,8 @@ class Session:
         self.confirm_queue: queue.Queue = queue.Queue()
         self.agent: Agent | None = None
         self.busy = False
+        self.history: Conversation | None = None
+        self.session_name: str | None = None
 
     # ---- 事件广播 ----
 
@@ -115,11 +127,14 @@ def _run_task(session: Session, task: str, use_mock: bool, script: str,
         if recorder is not None:
             recorder.record(kind, payload)
 
+    # history 传进去 = 接着上一轮的记录往下聊（网页多轮）。
+    # 一开始是 None，run() 会新建一本，下面 finally 里再回写给 session 留着下次用。
     agent = Agent(
         client,
         max_steps=max_steps,
         verbose=False,
         on_event=on_event,
+        history=session.history,
     )
     session.agent = agent
     try:
@@ -127,6 +142,17 @@ def _run_task(session: Session, task: str, use_mock: bool, script: str,
     except Exception as e:  # 兜底：任何意外都要告诉界面，而不是让线程悄悄死掉
         session.emit("error", message=f"{type(e).__name__}: {e}")
     finally:
+        # 回写：哪怕中途出错，已经聊过的部分也要留住
+        session.history = agent.history
+        if session.session_name:
+            hist = agent.history
+            try:
+                session_save(hist, session.session_name)
+                session.emit("session", name=session.session_name, saved=True,
+                             messages=len(hist.messages) if hist else 0)
+            except OSError as e:  # 存档失败不该影响正在跑的任务
+                session.emit("session", name=session.session_name, saved=False,
+                             messages=len(hist.messages) if hist else 0, message=str(e))
         if recorder is not None:
             recorder.close()
             session.emit("trace", path=os.path.basename(recorder.path))
@@ -245,6 +271,13 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/report":
             # 结构化统计（跟命令行 --report 同一份聚合结果，口径不会打架）
             self._send_json(report_data(TRACES_DIR))
+        elif path == "/api/sessions":
+            self._send_json({
+                "current": self.session.session_name,
+                "messages": len(self.session.history.messages)
+                            if self.session.history else 0,
+                "sessions": list_sessions(),
+            })
         else:
             self.send_error(404)
 
@@ -302,6 +335,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/task":
             self._post_task(body)
+        elif path == "/api/session":
+            self._post_session(body)
         elif path == "/api/confirm":
             self.session.confirm_queue.put(bool(body.get("allow")))
             self._send_json({"ok": True})
@@ -311,6 +346,58 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": True})
         else:
             self.send_error(404)
+
+    def _post_session(self, body: dict) -> None:
+        """切换 / 新建 / 删除会话存档。
+
+        跑任务途中不允许切换：history 正被 agent 线程用着，
+        这时候换掉会出现「两个线程写同一本记录」，上下文就串味了。
+        """
+        s = self.session
+        if s.busy:
+            self._send_json({"error": "agent 正在忙，等它跑完再切换会话"}, 409)
+            return
+
+        action = (body.get("action") or "").strip()
+        name = safe_name(body.get("name") or "")
+
+        if action == "open":
+            if not name:
+                self._send_json({"error": "缺少会话名"}, 400)
+                return
+            conv = session_load(name)      # 不存在就是 None → 下一个任务自动新开
+            s.session_name = name
+            s.history = conv
+            n = len(conv.messages) if conv else 0
+            s.emit("session", name=name, restored=conv is not None, messages=n)
+            self._send_json({"ok": True, "current": name, "restored": conv is not None,
+                             "messages": n})
+
+        elif action == "new":
+            if not name:
+                self._send_json({"error": "缺少会话名"}, 400)
+                return
+            s.session_name = name
+            s.history = None              # 新会话 = 一本空白记录
+            s.emit("session", name=name, restored=False, messages=0)
+            self._send_json({"ok": True, "current": name})
+
+        elif action == "close":
+            # 回到「临时会话」：还是能多轮聊，只是不落盘
+            s.session_name = None
+            s.history = None
+            s.emit("session", name=None, restored=False, messages=0)
+            self._send_json({"ok": True, "current": None})
+
+        elif action == "delete":
+            removed = session_delete(name)
+            if removed and s.session_name == name:
+                s.session_name = None
+                s.history = None
+            self._send_json({"ok": removed})
+
+        else:
+            self._send_json({"error": f"未知的 action：{action}"}, 400)
 
     def _post_task(self, body: dict) -> None:
         task = (body.get("task") or "").strip()

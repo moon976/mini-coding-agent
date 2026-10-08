@@ -38,6 +38,15 @@
       <input id="trace-toggle" type="checkbox" checked>
       <span>记录 trace</span>
     </label>
+    <label class="field" title="选一个会话就会存档到 sessions/，下次启动还能读回来；不选也能连续多轮聊，只是不落盘">
+      <span>会话</span>
+      <select id="session-select">
+        <option value="">临时会话（不存档）</option>
+      </select>
+    </label>
+    <button id="session-new" class="mini-btn" title="新建一个存档会话">新建</button>
+    <button id="session-del" class="mini-btn" title="删除当前存档会话">删除</button>
+    <span id="session-info" class="session-note"></span>
     <button id="report-btn" class="mini-btn" title="汇总 traces/ 里所有记录">统计报告</button>
     <div class="status"><span id="status-dot" class="dot idle"></span><span id="status-text">空闲</span></div>
   </div>
