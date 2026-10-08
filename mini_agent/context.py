@@ -59,6 +59,63 @@ class Conversation:
             self.task = message.get("content", "")
         self.messages.append(message)
 
+    # ------------------------------------------------------------------ #
+    # 存取（会话持久化用，见 session.py）
+    # ------------------------------------------------------------------ #
+
+    def to_dict(self) -> dict:
+        """导出成可 JSON 序列化的字典。
+
+        注意 **不存 system**：守则属于代码，不属于会话。
+        将来改进了 system prompt，旧会话恢复后应该立刻用上新版，
+        而不是抱着存盘时那份旧的继续跑。
+        """
+        return {
+            "task": self.task,
+            "messages": self.messages,
+            "compactions": self.compactions,
+            "truncations": self.truncations,
+            "summarized": self._summarized,
+            "estimator": self.estimator.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict, system_prompt: str,
+                  budget_tokens: int = MAX_CONTEXT_TOKENS) -> Conversation:
+        """从字典恢复。坏数据一律容忍（退回空会话），加载失败不该让程序崩。"""
+        conv = cls(system_prompt, budget_tokens=budget_tokens,
+                   estimator=TokenEstimator.from_dict(data.get("estimator")))
+        msgs = data.get("messages")
+        conv.messages = [m for m in msgs if isinstance(m, dict)] if isinstance(msgs, list) else []
+        conv.task = str(data.get("task") or "")
+        conv.compactions = int(data.get("compactions") or 0)
+        conv.truncations = int(data.get("truncations") or 0)
+        conv._summarized = int(data.get("summarized") or 0)
+        conv.sanitize()
+        return conv
+
+    def sanitize(self) -> int:
+        """清掉会让接口报错的孤儿 tool 消息，返回清理了几条。
+
+        正常跑出来的历史不会有这种消息（压缩逻辑保证了整组删），
+        但会话文件是人能打开编辑的 JSON —— 手改过、或者中途换过版本，
+        就可能留下「这是 call_3 的结果」而历史里根本没有 call_3 的情况。
+        与其让接口报个看不懂的错，不如加载时就修干净。
+        """
+        kept = []
+        seen_assistant = False
+        dropped = 0
+        for m in self.messages:
+            role = m.get("role")
+            if role == "assistant":
+                seen_assistant = True
+            elif role == "tool" and not seen_assistant:
+                dropped += 1
+                continue
+            kept.append(m)
+        self.messages = kept
+        return dropped
+
     def all(self) -> list:
         """交给模型的完整消息列表。"""
         return [self.system] + self.messages
@@ -275,6 +332,58 @@ class Conversation:
             ),
         }]
         return True
+
+    # ------------------------------------------------------------------ #
+    # 存取：把整段对话存成 JSON，下次能接着聊
+    # ------------------------------------------------------------------ #
+
+    def to_dict(self) -> dict:
+        """序列化。存的是「恢复一次对话所需的全部状态」。
+
+        容易漏掉的两样：
+        - estimator：校准过的单价很值钱（省得下次重新校准两轮才准）
+        - compactions / truncations：统计数字，跨会话累计才对得上
+        """
+        return {
+            "version": 1,
+            "system": self.system.get("content", ""),
+            "task": self.task,
+            "budget": self.budget,
+            "messages": self.messages,
+            "compactions": self.compactions,
+            "truncations": self.truncations,
+            "_summarized": self._summarized,
+            "estimator": self.estimator.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict | None):
+        """反序列化。
+
+        这里是**防御性**写法：会话文件是用户能随手改的东西，而且可能是旧版本写的。
+        字段缺失、类型不对、messages 不是列表 —— 一律退回「当作全新会话」，
+        绝不让「读档失败」变成「程序崩溃」。
+        """
+        if not isinstance(data, dict):
+            return None
+        messages = data.get("messages")
+        if not isinstance(messages, list):
+            return None
+
+        conv = cls(
+            str(data.get("system") or ""),
+            budget_tokens=int(data.get("budget") or MAX_CONTEXT_TOKENS),
+            estimator=TokenEstimator.from_dict(data.get("estimator")),
+        )
+        # 逐条校验：一条坏消息不该让整段历史报废
+        for m in messages:
+            if isinstance(m, dict) and m.get("role"):
+                conv.messages.append(m)
+        conv.task = str(data.get("task") or "")
+        conv.compactions = int(data.get("compactions") or 0)
+        conv.truncations = int(data.get("truncations") or 0)
+        conv._summarized = int(data.get("_summarized") or 0)
+        return conv
 
     def ensure_fits(self) -> int:
         """反复压缩直到装得下。返回一共压了几轮。

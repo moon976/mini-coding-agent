@@ -14,6 +14,11 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORKSPACE_DIR = os.path.join(ROOT_DIR, "workspace")
 # 任务过程落盘的目录（traces/*.jsonl），见 trace.py。里面是运行产物，不进仓库。
 TRACES_DIR = os.path.join(ROOT_DIR, "traces")
+# 会话存档目录（sessions/*.json），见 session.py。同样是运行产物，不进仓库。
+SESSIONS_DIR = os.path.join(ROOT_DIR, "sessions")
+# 会话存档目录（sessions/*.json），见 session.py。
+# 里面是完整对话历史，可能包含你贴给 agent 的代码片段 —— 同样不进仓库。
+SESSIONS_DIR = os.path.join(ROOT_DIR, "sessions")
 
 # 对话历史的预算。超过就会触发压缩（见 context.py）。
 #

@@ -10,6 +10,9 @@ workspace/*
 # 任务过程落盘（traces/*.jsonl）：运行产物，不是项目代码
 traces/
 
+# 会话存档（sessions/*.json）：里面是历史对话，可能含敏感内容，不进仓库
+sessions/
+
 # Python / 编辑器产物
 __pycache__/
 *.pyc

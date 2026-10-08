@@ -84,3 +84,26 @@ class TokenEstimator:
         if self.calibrations:
             return f"{self.chars_per_token:.2f} 字符/token（已校准 {self.calibrations} 次）"
         return f"{self.chars_per_token:.2f} 字符/token（初始值，尚未校准）"
+
+    # ------------------------------------------------------------ 存取
+
+    def to_dict(self) -> dict:
+        """存进会话文件。校准过的单价要一起存，否则下次进来又得重新校准一遍。"""
+        return {
+            "chars_per_token": self.chars_per_token,
+            "calibrations": self.calibrations,
+            # 上一次观测样本。差分校准需要「上一次」，丢了它就得多跑一轮才能校准出来。
+            "prev": list(self._prev) if self._prev else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict | None):
+        """从会话文件恢复。数据坏了就退回一个全新的，绝不能让加载失败把程序搞崩。"""
+        if not isinstance(data, dict):
+            return cls()
+        est = cls(float(data.get("chars_per_token") or CHARS_PER_TOKEN_HINT))
+        est.calibrations = int(data.get("calibrations") or 0)
+        prev = data.get("prev")
+        if isinstance(prev, (list, tuple)) and len(prev) == 2:
+            est._prev = (int(prev[0]), int(prev[1]))
+        return est
