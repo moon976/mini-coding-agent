@@ -182,6 +182,11 @@ function renderReport(d) {
   cells.push(cell('平均工具调用', d.means.tool_calls));
   cells.push(cell('平均失败', d.means.tool_failures));
   cells.push(cell('平均请求', d.means.requests));
+  // 压缩平时是 0，全 0 就不占版面；一旦出现，正好说明「长任务真的撑到了预算」
+  if (d.means && (d.means.truncations || d.means.compactions)) {
+    cells.push(cell('上下文 截断/压缩',
+      d.means.truncations + ' / ' + d.means.compactions));
+  }
   if (d.tokens) {
     cells.push(cell('平均输入 token', d.tokens.prompt));
     cells.push(cell('平均输出 token', d.tokens.completion));

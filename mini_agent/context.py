@@ -16,11 +16,24 @@
 
 from __future__ import annotations
 
-from .config import MAX_CONTEXT_TOKENS
+import json
+
+from .config import (
+    LONG_OUTPUT_CHARS,
+    MAX_CONTEXT_TOKENS,
+    TRUNCATE_HEAD_CHARS,
+    TRUNCATE_TAIL_CHARS,
+)
 from .tokens import TokenEstimator
 
 
 MAX_COMPACT_ROUNDS = 50
+
+# 摘要行的开头标记。它同时充当「这条已经压过了，别再压一次」的记号 ——
+# 因为摘要存成 user 角色，查找「最早的 assistant」时会自然跳过它，
+# 不需要额外的状态字段（额外字段还得担心被接口拒收）。
+SUMMARY_MARK = "[摘要]"
+COMPACT_MARK = "[上下文已压缩]"
 
 
 class Conversation:
@@ -37,7 +50,9 @@ class Conversation:
         # 不给就自己建一个。给了的话（比如测试里想钉死单价），全程共用同一个。
         self.estimator = estimator or TokenEstimator()
         self.task: str = ""
-        self.compactions = 0
+        self.compactions = 0      # 有损压缩次数（摘要 + 整组丢弃）
+        self.truncations = 0      # 无损截断次数（只砍工具输出的中间部分）
+        self._summarized = 0      # 已摘要到第几组，用于编号
 
     def add(self, message: dict) -> None:
         if message.get("role") == "user" and not self.task:
@@ -66,8 +81,158 @@ class Conversation:
         """
         return self.estimator.calibrate(self.size(), real_prompt_tokens)
 
+    # ------------------------------------------------------------------ #
+    # 三级压缩。顺序很关键：先做无损的，实在不够再做有损的。
+    # ------------------------------------------------------------------ #
+
+    def truncate_long_outputs(self) -> int:
+        """第一级（近乎无损）：把过长的工具输出砍成「头 + 尾」。返回截断了几条。
+
+        为什么保留头尾各一段，而不是只留开头？
+            报错堆栈的**原因**在最前面，而**结论**（哪几个用例失败、退出码多少）
+            往往在最后面。只留开头会丢结论，只留结尾会丢原因。
+
+        为什么这一级算「无损」：
+            被砍掉的中间部分是已经看过、且能通过同一条命令重新拿到的原始数据；
+            而下面两级丢掉的是「做过什么」这个事实，丢了就再也拼不回来。
+
+        幂等性（很重要）：截断之后总长会降到阈值以下，所以再调用一次不会重复砍，
+        不会出现「越砍越短直到只剩省略号」的退化。
+        """
+        n = 0
+        for m in self.messages:
+            if m.get("role") != "tool":
+                continue
+            text = str(m.get("content") or "")
+            if len(text) <= LONG_OUTPUT_CHARS:
+                continue
+            head = text[:TRUNCATE_HEAD_CHARS]
+            tail = text[-TRUNCATE_TAIL_CHARS:] if TRUNCATE_TAIL_CHARS else ""
+            omitted = len(text) - len(head) - len(tail)
+            m["content"] = (
+                f"{head}\n\n"
+                f"…（此处省略 {omitted} 字符，原文共 {len(text)} 字符。"
+                f"需要看完整内容请重新调用该工具）\n\n"
+                f"{tail}"
+            )
+            n += 1
+        return n
+
+    def summarize_oldest_group(self) -> bool:
+        """第二级（有损但保事实）：把最早的一组压成一行「谁调用了什么、结果如何」。
+
+        和 compact()（第三级）的区别：
+            第三级是**整组消失**，模型只知道「被删了 N 条」；
+            这一级留下的是一条结构化轨迹 —— 它知道自己读过哪个文件、
+            跑过什么命令、那一步是成功还是失败。这样它就不会因为"忘了做过什么"
+            而重复劳动，也不会误以为某件事没发生过。
+
+        返回 False 的两种情况：
+            1. 没有 assistant 消息可压（还没开始，或全压完了）
+            2. 压出来的摘要比原文还长 —— 那就说明这组本来就不值得压，
+               交给第三级直接丢掉更划算（宁可丢，也不能越压越大）
+        """
+        start = next(
+            (i for i, m in enumerate(self.messages) if m.get("role") == "assistant"),
+            None,
+        )
+        if start is None:
+            return False
+
+        end = start + 1
+        while end < len(self.messages) and self.messages[end].get("role") == "tool":
+            end += 1
+
+        group = self.messages[start:end]
+        self._summarized += 1
+        summary = self._describe_group(group, self._summarized)
+
+        old_chars = sum(len(str(m.get("content") or "")) for m in group)
+        if len(summary) >= old_chars:
+            self._summarized -= 1  # 没真压，编号别白白吃掉
+            return False
+
+        self.messages[start:end] = [{"role": "user", "content": summary}]
+        return True
+
+    def _describe_group(self, group: list, order: int) -> str:
+        """把一组消息写成一行摘要。
+
+        设计原则：**只记录事实，不记录内容。**
+        「读过 calc.py，1234 字符，成功」—— 日后模型想起来还得读，就知道再读一次；
+        但如果只写「读过某个文件」，它连该读哪个都不知道，等于白记。
+        """
+        head = group[0] if group else {}
+
+        # 模型这一步的意图：取它说的第一句非空话（原文可能很长，只留 60 字符）
+        intent = ""
+        for line in str(head.get("content") or "").splitlines():
+            if line.strip():
+                intent = line.strip()[:60]
+                break
+
+        calls = head.get("tool_calls") or []
+        results = group[1:]
+
+        parts = []
+        for i, call in enumerate(calls):
+            name, args = self._call_name_args(call)
+            brief = self._brief_args(args)
+            res = results[i] if i < len(results) else None
+            parts.append(f"{name}({brief}) → {self._result_status(res)}")
+
+        body = "；".join(parts) if parts else "（未调用工具，只是说话）"
+        return (
+            f"{SUMMARY_MARK} 第 {order} 步「{intent}」：{body}。"
+            f"原文已省略，需要细节请重新调用工具。"
+        )
+
+    @staticmethod
+    def _call_name_args(call) -> tuple:
+        """工具调用有两种长相：OpenAI 的 {function:{name,arguments}}，
+        以及我们内部简化过的 {name,arguments}。两种都要认得。"""
+        if not isinstance(call, dict):
+            return "?", ""
+        fn = call.get("function") or {}
+        name = fn.get("name") or call.get("name") or "?"
+        args = fn.get("arguments") or call.get("arguments") or ""
+        return name, args
+
+    @staticmethod
+    def _brief_args(raw) -> str:
+        """把工具参数压成 `path=calc.py, content=def add…` 这种一眼能看懂的形式。
+
+        write_file 的 content 可能有几千字符，不截断的话摘要会比原文还长，
+        那就失去压缩的意义了（上面 summarize_oldest_group 会因此放弃这一级）。
+        """
+        if not raw:
+            return ""
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return str(raw)[:60]
+        if not isinstance(data, dict):
+            return str(raw)[:60]
+        items = []
+        for k, v in data.items():
+            s = str(v)
+            if len(s) > 40:
+                s = s[:40] + "…"
+            items.append(f"{k}={s}")
+        return ", ".join(items)
+
+    @staticmethod
+    def _result_status(res) -> str:
+        """结果成败 + 规模。让模型知道这一步是成是败，以及返回有多大。"""
+        if not res:
+            return "无结果"
+        text = str(res.get("content") or "")
+        head = text[:200]
+        failed = any(w in head for w in ("错误", "出错", "异常", "失败", "Traceback"))
+        return f"{'失败' if failed else '成功'}，{len(text)} 字符"
+
     def compact(self) -> bool:
-        """压缩一次：删掉最早的一整组「模型说话 + 它引发的工具结果」。成功返回 True。
+        """第三级（最狠）：删掉最早的一整组「模型说话 + 它引发的工具结果」。成功返回 True。
 
         必须整组删，理由见文件开头。这里还有一个容易写错的坑：
         如果每次删完都往头部再插一条「说明话」，而下一次删除又只删到那条说明为止，
@@ -88,32 +253,59 @@ class Conversation:
         while end < len(self.messages) and self.messages[end].get("role") == "tool":
             end += 1
 
-        dropped_n = end  # 含前面可能被一并删掉的提示消息
-        del self.messages[:end]
-        self.compactions += 1
+        # 只删这一组，不碰它前面的东西。
+        # 早期版本是 `del self.messages[:end]`（从头删），那会把第二级辛苦压出来的
+        # 摘要行一起删掉 —— 越压越亏。改成只删目标组，前面的轨迹就能一直留着。
 
-        self.messages.insert(0, {
+        # 但有个例外：如果紧挨着的前一条**也是**压缩提示，就把它一起替换掉，
+        # 而不是再追加一条。否则连续丢几组之后，历史开头会堆一叠一模一样的
+        # 「[上下文已压缩]…」，白白占预算，还挤掉真正有用的摘要（实测堆到过十几条）。
+        replace_from = start
+        prev = self.messages[start - 1] if start > 0 else None
+        if prev is not None and str(prev.get("content") or "").startswith(COMPACT_MARK):
+            replace_from = start - 1
+
+        dropped_n = end - replace_from
+        self.messages[replace_from:end] = [{
             "role": "user",
             "content": (
-                f"[上下文已压缩] 为控制长度，最早的 {dropped_n} 条记录已被移除。"
+                f"{COMPACT_MARK} 为控制长度，已移除较早的 {dropped_n} 条记录。"
                 f"你最初的任务是：{self.task}。"
                 f"缺少信息请用工具重新查看，然后继续。"
             ),
-        })
+        }]
         return True
 
     def ensure_fits(self) -> int:
-        """反复压缩直到装得下。返回压缩次数。
+        """反复压缩直到装得下。返回一共压了几轮。
 
-        这里额外加了一道保险：最多压 MAX_COMPACT_ROUNDS 次。
-        哪怕将来压缩逻辑被人改坏、每轮不再变小，也只是放弃压缩而不是卡死整个程序。
+        顺序是**先无损、后有损**：
+            1. truncate_long_outputs —— 只砍超长输出的中间部分，几乎不丢信息
+            2. summarize_oldest_group —— 压成一行轨迹，丢内容但保事实
+            3. compact              —— 整组丢弃，连事实一起丢
+
+        为什么要分级？一刀切地丢，模型会「忘记自己做过什么」，
+        于是重复读同一个文件、重跑同一条命令 —— 步数变多、token 更贵，
+        还可能因为"我以为没做过"而给出错误结论。
+
+        保险丝照旧：最多 MAX_COMPACT_ROUNDS 轮。哪怕将来某一级被人改坏、
+        每轮不再变小，也只是放弃压缩而不是卡死整个程序。
+        注意这里判的是 tokens() 而不是 size()：预算单位是 token。
         """
         rounds = 0
-        # 注意这里判的是 tokens() 而不是 size()：预算单位是 token。
-        # 保险丝仍然保留 —— 哪怕将来压缩逻辑被人改坏、每轮不再变小，
-        # 也只是放弃压缩而不是卡死整个程序。
         while self.tokens() > self.budget and rounds < MAX_COMPACT_ROUNDS:
-            if not self.compact():
-                break
-            rounds += 1
+            n = self.truncate_long_outputs()
+            if n:
+                self.truncations += n
+                rounds += 1
+                continue
+            if self.summarize_oldest_group():
+                self.compactions += 1
+                rounds += 1
+                continue
+            if self.compact():
+                self.compactions += 1
+                rounds += 1
+                continue
+            break  # 三级都无从下手，再循环也不会变小
         return rounds

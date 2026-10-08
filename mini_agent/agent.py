@@ -112,16 +112,16 @@ class Agent:
         """
         history = self.history
         total = history.size() if history else 0
-        compactions = history.compactions if history else 0
-        # 预算以 token 为单位；顺带把字符数和校准后的单价打出来，方便对照
+        # 预算以 token 为单位。压缩分两级，分开显示：
+        # 「截断」是无损的（只砍超长输出的中间部分），「压缩」是有损的（丢内容）。
         if history:
             roughly = history.tokens()
             line = (
                 f"[统计] 对话历史：{total} 字符 ≈ {roughly} token / 预算 {history.budget}"
-                f"，压缩过 {compactions} 次"
+                f"，截断 {history.truncations} 条（无损），压缩 {history.compactions} 组（有损）"
             )
         else:
-            line = f"[统计] 对话历史：{total} 字符，压缩过 {compactions} 次"
+            line = f"[统计] 对话历史：{total} 字符"
         usage = getattr(self.client, "usage", None)
         if usage and usage.get("requests"):
             extra = f"，共 {usage['requests']} 次请求"
@@ -156,10 +156,13 @@ class Agent:
 
             self.emit("step", step=step)
 
-            # 0) 每次发请求前先看看历史有没有超预算，超了就压缩
+            # 0) 每次发请求前先看看历史有没有超预算，超了就分级压缩
             rounds = self.history.ensure_fits()
             if rounds:
-                self.emit("compact", rounds=rounds)
+                # 带上明细：无损截断和有损压缩是两回事，统计里要分开看
+                self.emit("compact", rounds=rounds,
+                          truncations=self.history.truncations,
+                          compactions=self.history.compactions)
 
             # 1) 问模型接下来做什么
             try:

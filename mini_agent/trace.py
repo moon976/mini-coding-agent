@@ -129,8 +129,28 @@ def summarize(events: list[dict], name: str = "") -> dict:
         "total_tokens": usage.get("total", 0),
         "requests": usage.get("requests", 0),
         "retries": usage.get("retries", 0),
-        "compactions": sum(e.get("rounds", 0) for e in events if e.get("type") == "compact"),
+        # 压缩分两级，分开统计。取最后一个 compact 事件的明细（它是累计值）；
+        # 旧版 trace 没有这些字段，就退回用 rounds 求和，保证老文件也能读。
+        "compactions": _last_compact_field(events, "compactions"),
+        "truncations": _last_compact_field(events, "truncations"),
     }
+
+
+def _last_compact_field(events: list, field: str) -> int:
+    """从最后一个压缩事件里取累计值；老文件里没有这两个字段，退回 rounds 求和。"""
+    last = None
+    for e in events:
+        if e.get("type") == "compact":
+            last = e
+    if last is None:
+        return 0
+    if field in last:
+        return int(last.get(field) or 0)
+    # 老版本只有 rounds。当时压缩还没分级，rounds 就等于「有损压缩」的次数；
+    # 而「截断」是后来才加的一级，老文件里不存在，不能拿 rounds 冒名顶替。
+    if field == "truncations":
+        return 0
+    return sum(int(e.get("rounds", 0) or 0) for e in events if e.get("type") == "compact")
 
 
 def _mean(values: list[float]) -> float:
@@ -175,7 +195,8 @@ def report_data(directory: str) -> dict:
 
     means = {
         key: _mean([r[key] for r in rows]) for key in
-        ("steps", "tool_calls", "tool_failures", "requests", "retries", "compactions")
+        ("steps", "tool_calls", "tool_failures", "requests", "retries",
+         "compactions", "truncations")
     }
 
     tok = [(r["prompt_tokens"], r["completion_tokens"], r["total_tokens"])
@@ -247,7 +268,8 @@ def report(directory: str) -> str:
     lines.append(f"  其中失败        {m['tool_failures']:>8.1f}")
     lines.append(f"  请求次数        {m['requests']:>8.1f}")
     lines.append(f"  重试次数        {m['retries']:>8.1f}")
-    lines.append(f"  上下文压缩      {m['compactions']:>8.1f}")
+    lines.append(f"  上下文截断      {m['truncations']:>8.1f}  （无损：砍超长输出的中间部分）")
+    lines.append(f"  上下文压缩      {m['compactions']:>8.1f}  （有损：摘要或整组丢弃）")
 
     if data["tokens"]:
         t = data["tokens"]
