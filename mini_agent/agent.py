@@ -41,15 +41,18 @@ SYSTEM_PROMPT = """你是一个编程智能体（coding agent），只能在用�
 
 
 class Agent:
-    def __init__(self, client, max_steps: int = 20, verbose: bool = True, on_event=None):
+    def __init__(self, client, max_steps: int = 20, verbose: bool = True, on_event=None,
+                 history: Conversation | None = None):
         self.client = client
         self.max_steps = max_steps
         self.verbose = verbose
+        # 传入已有历史 = 接着上次的聊（网页多轮、或 --session 恢复出来的）。
+        # 不给就是全新的一段。注意 run() 里只有在它是 None 时才新建，
+        # 所以同一个 Agent 连着 run() 几次，就是一轮一轮接着往下聊。
+        self.history: Conversation | None = history
         # on_event：外部注入的事件接收器。网页模式下由它把事件推给浏览器；
         # 不给的话就退回命令行打印（verbose=False 时什么都不做）。
         self.on_event = on_event
-        # 对话历史 = agent 的全部「记忆」，交给 Conversation 统一管理
-        self.history: Conversation | None = None
         # 停止开关：网页上的「停止」按钮就是置这个标记。
         # 为什么不用 kill 线程？强杀线程可能留下写了一半的文件，
         # 让它自己走完当前这一步再收手，状态才是干净的。
@@ -142,9 +145,16 @@ class Agent:
     # ------------------------------------------------------------ 主循环
 
     def run(self, task: str) -> str:
-        """执行一个任务，返回模型的最终答复。"""
+        """执行一个任务，返回模型的最终答复。
+
+        注意这里是 `if self.history is None` 而不是无条件新建：
+        传进来的历史（网页多轮、或 --session 读档恢复的）必须被接着用，
+        否则「接着上次聊」就只是一句空话 —— 这个坑真的踩过：读档显示恢复了 N 条，
+        结果 run() 一进来就把它们扔了，模型于是说"我没有之前的记录"。
+        """
         self._stop_requested = False
-        self.history = Conversation(SYSTEM_PROMPT, budget_tokens=MAX_CONTEXT_TOKENS)
+        if self.history is None:
+            self.history = Conversation(SYSTEM_PROMPT, budget_tokens=MAX_CONTEXT_TOKENS)
         self.history.add({"role": "user", "content": task})
         self.emit("start", task=task, max_steps=self.max_steps)
 

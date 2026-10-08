@@ -127,13 +127,44 @@ class AgentLoopTest(unittest.TestCase):
         self.assertTrue(called, "假模型剧本应该产生过工具调用")
         self.assertEqual(answered, called)
 
-    def test_each_run_starts_a_fresh_history(self):
-        """每个任务都是一本新记录本 —— 这是「不记得上一轮」的已知限制。"""
+    def test_runs_share_history_when_not_reset(self):
+        """同一个 Agent 连着 run 两次，第二次要接着第一次的记录往下写。
+
+        这是「多轮对话」的基础：网页端连续提问、命令行 --session 续聊，
+        都靠它。曾经这里写成了无条件新建，读档恢复了却立刻被扔掉，
+        模型于是回答"我没有之前的记录" —— 所以这条要钉死。
+        """
         agent = self._agent(MockClient("fix"))
         agent.run("第一个任务")
         first = agent.history
+        first_count = len(first.messages)
+
         agent.run("第二个任务")
-        self.assertIsNot(agent.history, first)
+
+        self.assertIs(agent.history, first)                    # 还是同一本
+        self.assertGreater(len(first.messages), first_count)    # 并且是往下追加
+
+    def test_fresh_agent_starts_empty_history(self):
+        """没注入历史时，第一件事应该是新建一本（而不是往 None 里写）。"""
+        agent = self._agent(MockClient("fix"))
+        self.assertIsNone(agent.history)
+        agent.run("第一个任务")
+        self.assertIsNotNone(agent.history)
+        self.assertEqual(agent.history.messages[0]["role"], "user")
+
+    def test_injected_history_is_kept(self):
+        """显式注入的历史必须被接着用 —— 这是 --session 读档能生效的前提。"""
+        from mini_agent.context import Conversation
+
+        seeded = Conversation("守则", budget_tokens=9999)
+        seeded.add({"role": "user", "content": "上一轮聊到这儿"})
+        agent = Agent(MockClient("fix"), max_steps=3, verbose=False, history=seeded)
+
+        agent.run("接着上一轮")
+
+        self.assertIs(agent.history, seeded)
+        self.assertEqual(agent.history.messages[0]["content"], "上一轮聊到这儿")
+        self.assertEqual(agent.history.budget, 9999)
 
     # ------------------------------------------------------ 事件流
 

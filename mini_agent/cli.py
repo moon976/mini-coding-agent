@@ -9,7 +9,7 @@ from __future__ import annotations
 import argparse
 import sys
 
-from .agent import Agent
+from .agent import SYSTEM_PROMPT, Agent
 from .config import TRACES_DIR, load_settings
 from .llm import MockClient, OpenAICompatClient
 from .tools import set_confirm_hook
@@ -99,7 +99,35 @@ def main() -> None:
         action="store_true",
         help="读取 traces/ 里所有记录，打印成功率 / 平均步数 / 平均 token 等统计",
     )
+    parser.add_argument(
+        "--session",
+        metavar="名字",
+        help="会话存档名：有存档就读档接着聊，没有就新建；每次任务结束自动存档",
+    )
+    parser.add_argument("--sessions", action="store_true", help="列出所有会话存档")
+    parser.add_argument("--forget", metavar="名字", help="删掉某个会话存档")
     args = parser.parse_args()
+
+    if args.sessions:
+        from .config import SESSIONS_DIR
+        from .session import list_sessions
+
+        rows = list_sessions()
+        if not rows:
+            print("还没有会话存档。跑一次 `python main.py --session 名字 \"任务\"` 就有了。")
+            return
+        print(f"共 {len(rows)} 个会话存档（{SESSIONS_DIR}），最近用过的在前：")
+        for r in rows:
+            print(f"  {r['when']}  {r['name']:<20s} {r['messages']:>4d} 条   {r['task']}")
+        return
+
+    if args.forget:
+        from .session import delete, safe_name
+
+        name = safe_name(args.forget)
+        print(f"已删除会话「{name}」。" if delete(name)
+              else f"没有找到会话「{name}」，无需删除。")
+        return
 
     if args.report:
         from .trace import report
@@ -130,7 +158,26 @@ def main() -> None:
     except RuntimeError as e:
         print(str(e), file=sys.stderr)
         sys.exit(1)
-    agent = Agent(client, max_steps=args.max_steps, verbose=False)
+    # ---- 会话存档：有就读档，没有就新建 ----
+    history = None
+    session_name = None
+    if args.session:
+        from .session import describe, load, safe_name
+
+        session_name = safe_name(args.session)
+        history = load(session_name)
+        if history is None:
+            print(f"[会话] 没找到「{session_name}」的存档，这次会新建一个。")
+        else:
+            print(f"[会话] 已恢复「{session_name}」：{describe(history)}")
+            # 守则（system prompt）是代码的一部分，会随版本演进。
+            # 存档里带着的是**当时**的守则；如果和当前版本不一样，用新的 ——
+            # 否则用户改了守则却对老会话不生效，会以为是 bug。
+            if history.system.get("content") != SYSTEM_PROMPT:
+                history.system["content"] = SYSTEM_PROMPT
+                print("[会话] 守则已更新为当前版本。")
+
+    agent = Agent(client, max_steps=args.max_steps, verbose=False, history=history)
 
     # 把「打印给人看」和「落盘供复盘」串在同一个 handler 上。
     # 主循环不知道、也不需要知道有第二个人在听 —— 它只管 emit。
@@ -158,6 +205,14 @@ def main() -> None:
             if current[0] is not None:
                 current[0].close()
                 current[0] = None
+            # 存档放在 finally 里：就算中途 Ctrl+C 打断，也已经聊过的部分不会白丢。
+            if session_name and agent.history is not None:
+                from .session import save
+
+                try:
+                    print(f"[会话] 已存档 → {save(agent.history, session_name)}")
+                except OSError as e:
+                    print(f"[会话] 存档失败（对话内容没丢，只是没写进文件）：{e}")
 
     if args.task:
         run_one(args.task)
