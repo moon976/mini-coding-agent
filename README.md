@@ -17,6 +17,35 @@ python main.py --mock --script retry "修好 hello.py"        # 演示失败后�
 python main.py --mock --script loop --max-steps 3 "修好 hello.py"  # 演示步数上限这个刹车
 ```
 
+## 会话存档：退出后再进来还能接着聊
+
+默认每次启动是一段全新对话。加 `--session 名字` 就会存档，下次同名字自动读档：
+
+```bash
+python main.py --session 重构 "看看 workspace 里有哪些文件"     # 新建并存档
+python main.py --session 重构 "刚才第一个文件里有什么函数"       # 读档后接着聊
+python main.py --sessions                                      # 列出所有存档
+python main.py --forget 重构                                   # 删掉某个存档
+```
+
+实测（两个**完全独立**的进程，第二个能答出第一个告诉它的数字）：
+
+```
+进程1：记住这个数字：42719      → 好的
+进程2：我刚才让你记住的数字是多少 → 42719
+```
+
+存档存在 `sessions/*.json`（不进仓库，里面可能含敏感对话）。
+
+三个实现上的讲究：
+
+- **原子写**：先写 `.tmp` 再 `os.replace`。直接覆盖写的话，写到一半被 Ctrl+C 打断
+  会留下半截 JSON，下次读档失败——那比没存还糟，因为用户以为存住了。
+- **读档失败一律退化成新会话**：文件坏了、格式不对、个别消息损坏，
+  都不许抛异常。顶多是"从头聊"，不能是"程序打不开"。
+- **守则（system prompt）以代码为准**：存档里存的是**当时**的守则，
+  如果代码改过，读档时用新版，否则改了守则却对老会话不生效，会让人以为见了鬼。
+
 ## 接上真实模型
 
 1. 复制 `.env.example` 为 `.env`，填入 `LLM_API_KEY`（DeepSeek / 任意 OpenAI 兼容网关均可）。
@@ -56,8 +85,9 @@ coding-agent/
 │   ├── cli.py           命令行
 │   ├── web.py           网页后端（仅标准库）：SSE 推事件 + 收指令
 │   ├── trace.py         任务过程落盘（jsonl）与离线统计
-│   └── tokens.py        token 估算器（零依赖，用真实 usage 自动校准）
-├── tests/               单元测试（63 个用例，不需要 key）
+│   ├── tokens.py        token 估算器（零依赖，用真实 usage 自动校准）
+│   └── session.py       会话存档（JSON）：退出后再进来还能接着聊
+├── tests/               单元测试（82 个用例，不需要 key）
 ├── web/                 前端三件套（原生 HTML/CSS/JS，无框架无 CDN）
 └── workspace/           agent 唯一能读写文件的目录
 ```
@@ -107,7 +137,7 @@ python main.py --yes "同样的任务"                      # 自动放行，但
 ## 测试
 
 ```bash
-python -m unittest discover -s tests -v     # 63 个用例，不需要 API key
+python -m unittest discover -s tests -v     # 82 个用例，不需要 API key
 ```
 
 用假模型把「模型」这个变量钉死，单独验证循环本身，覆盖五个文件：
@@ -117,6 +147,7 @@ python -m unittest discover -s tests -v     # 63 个用例，不需要 API key
 | test_agent | 三个终止出口各自能触发；模型出错返回文字而不是崩；tool 结果 id 对得上 tool_call；**真实 token 消耗确实回流进了估算器** |
 | test_tools | 路径锁拦得住越界（且说清边界）；edit_file 找不到不改、多处不改；**含换行的命令被拦下且第一行也不执行**；工具永不抛异常 |
 | test_context | system 守则永不被删；压缩整组删、不留孤儿 tool 消息；保险丝能终止循环；三级压缩的顺序与幂等性（截断不重复砍、摘要不重复压） |
+| test_session | 存档往返不丢东西（含校准过的单价）；文件坏了退化成新会话而不是崩溃；文件名挡得住路径穿越；原子写不留 .tmp |
 | test_tokens | 差分校准真的能消掉工具说明书的固定开销；极端观测不会让单价跑飞 |
 | test_trace | 落盘能原样回放；结局判定准确；文件名不互相覆盖 |
 
@@ -209,8 +240,7 @@ python main.py --report                    # 读所有记录，打印统计
 
 ## 还没做的
 
-- 会话持久化（退出后再进来，上下文就没了）
-- 网页端的多轮上下文（目前每个任务开一段新的对话历史）
+- 网页端的多轮上下文（网页上每次发任务仍是新开一段对话，`--session` 只在命令行有）
 - 分级摘要目前是**规则**生成的（模板拼装），不是让模型自己写摘要。
   让模型写会更贴合语义，但要多一次请求、多花 token，而且长任务里会递归放大，
   权衡下来选了零成本、可预测的规则方案。
